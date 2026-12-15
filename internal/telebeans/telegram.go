@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,22 @@ type Telegram struct {
 	Base string
 	HTTP *http.Client
 }
+
+type TelegramError struct {
+	Method      string
+	Code        int
+	Description string
+}
+
+func (e *TelegramError) Error() string {
+	return fmt.Sprintf("Telegram %s: %s", e.Method, e.Description)
+}
+
+func telegramErrorIs(err error, method, description string) bool {
+	var apiError *TelegramError
+	return errors.As(err, &apiError) && apiError.Method == method && apiError.Code == 400 && strings.Contains(apiError.Description, description)
+}
+
 type User struct {
 	ID int64 `json:"id"`
 }
@@ -73,12 +90,13 @@ func (t *Telegram) call(ctx context.Context, method string, body, out any) error
 		OK          bool            `json:"ok"`
 		Result      json.RawMessage `json:"result"`
 		Description string          `json:"description"`
+		Code        int             `json:"error_code"`
 	}
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&result); err != nil {
 		return fmt.Errorf("Telegram %s: invalid response (HTTP %d)", method, resp.StatusCode)
 	}
 	if !result.OK {
-		return fmt.Errorf("Telegram %s: %s", method, result.Description)
+		return &TelegramError{Method: method, Code: result.Code, Description: result.Description}
 	}
 	if out != nil {
 		return json.Unmarshal(result.Result, out)
@@ -107,7 +125,7 @@ func (t *Telegram) Edit(ctx context.Context, chat, message int64, text string, k
 		k = Keyboard{}
 	}
 	err := t.call(ctx, "editMessageText", map[string]any{"chat_id": chat, "message_id": message, "text": text, "reply_markup": map[string]any{"inline_keyboard": k}}, nil)
-	if err != nil && strings.Contains(err.Error(), "message is not modified") {
+	if telegramErrorIs(err, "editMessageText", "message is not modified") {
 		return nil
 	}
 	return err

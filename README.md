@@ -76,8 +76,26 @@ After editing `config.json`, run `docker compose restart telebeans`. After editi
 - Known categories save immediately. Unknown categories show a paginated account picker. After saving, **Запомнить** can make the word an alias.
 - Saved entries have payment, edit amount/narration/date, and undo buttons. Payment changes affect that entry; undo deletes it through Fava.
 - `/cancel` exits a pending text edit; `/help` shows examples.
+- Text edits expire after 30 minutes. After that, ordinary expense messages are processed as new expenses. Starting an edit sends a fresh prompt; a prompt that fails to send leaves no pending edit.
+- `/recent` lists up to ten recently saved bot entries. Select **Открыть** to get a fresh card with edit, payment, and undo buttons. The list and cards read current contents from Fava and omit entries deleted from the ledger.
 
 Try `дома 350`, change payment to cash, edit the amount, and undo. Verify the entry and its removal in production Fava.
+
+## Find transactions by amount
+
+Send a positive amount on its own, such as `1337`, `1337.50`, or `1337,50`. The bot searches the entire Fava ledger, including imported transactions, for the last three calendar months through today in the configured timezone. It uses `default_currency` (RSD in the example configuration).
+
+For `1337`, a transaction matches when an individual `Assets:…` posting is exactly `-1336`, `-1337`, or `-1338` in that currency. These are three exact amounts, not a continuous range. `1337.50` searches `1336.50`, `1337.50`, and `1338.50`. Expense splits do not affect matching; separate asset withdrawals are not added together. Incoming asset postings and postings in other currencies do not match.
+
+The reply shows up to five distinct transactions overall, newest ledger date first, with their payee/description and matching asset withdrawals. It says **Ничего не найдено** when there are no matches. Searching does not change the ledger or create a bot transaction.
+
+During an active text edit, numeric replies still edit that entry. Use `/cancel` first to search instead. After the 30-minute edit timeout, a bare number starts a search normally.
+
+## Disappearing chat messages
+
+Telegram's native auto-delete can remove messages after one day or another chosen duration. The bot recreates a card when Telegram reports that its original message is missing. `/recent` restores expense cards; `/bill ID` reopens this month's bill. Older cards' buttons stop working after a replacement is sent.
+
+Completed ledger writes are persisted before confirmation delivery. If Telegram delivery fails, the bot reports that the change already reached Fava and retries only the confirmation about once a minute while running, including after a restart. Reopening a saved card also recovers delivery. Telegram history deletion leaves saved ledger entries, learned aliases, and reminder state intact.
 
 ## Buy EUR with RSD
 
@@ -121,7 +139,7 @@ Add templates to `reminders` in `config.json` and restart. Example structure (re
 
 The prompt has **Добавить / Изменить сумму / Напомнить позже / Пропустить**. Add records the payment. For split bills, Change amount asks for amounts separated by spaces in the displayed order; the payment posting balances their sum.
 
-Snooze is 24 hours. Skip applies to the current month. Days 29–31 fall back to the month's last day. Reminders run while the bot is running; after restart it catches up within the current month. `/bills` lists templates; `/bill utilities` opens this month's prompt immediately. An already saved bill opens its existing entry.
+Snooze is 24 hours and sends a fresh reminder, including when it crosses a month or year boundary. Skip applies to the current month. Days 29–31 fall back to the month's last day. Reminders run while the bot is running; after restart it catches up within the current month and delivers overdue snoozes. `/bills` lists templates with this month's status: not added, awaiting payment, paid, skipped, or snoozed until a displayed time. `/bill utilities` opens this month's prompt immediately. An already saved bill opens its existing entry. Undoing a bill makes it unpaid and allows reopening it for another payment.
 
 Reminder IDs: lowercase ASCII letters, digits, `_` or `-`, up to 24 characters.
 
@@ -149,4 +167,6 @@ python3 -m venv /tmp/telebeans-fava-test
 go test ./... -fava-test-binary /tmp/telebeans-fava-test/bin/fava
 ```
 
-The test launches Fava with a temporary ledger and simulates Telegram over HTTP. It exercises add, payment changes, edits, undo, EUR selection, learned aliases, repeated updates, split bills, and EUR purchases with total RSD prices. It never contacts production Fava or Telegram. Python is used only for the test server.
+The tests launch Fava with a temporary ledger and simulate Telegram over HTTP. They exercise add, payment changes, edits, undo, EUR selection, learned aliases, repeated updates, split bills, EUR purchases with total RSD prices, and amount searches over imported ledger entries. Amount search cases cover neighboring amounts, deduplication before the five-result limit, date and currency filters, and decimal input. They never contact production Fava or Telegram. Python is used only for the test server.
+
+The regular Go tests also cover missing-message recovery, fresh snooze delivery, expired edits (including legacy state), confirmation retries across restarts without repeating ledger writes, `/recent`, and bill statuses.

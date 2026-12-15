@@ -2,6 +2,7 @@ package telebeans
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -15,6 +16,18 @@ type App struct {
 	Fava     *Fava
 	Telegram *Telegram
 	State    *State
+	Now      func() time.Time
+}
+
+const editTimeout = 30 * time.Minute
+
+var errTransactionDeleted = errors.New("транзакция уже удалена")
+
+func (a *App) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
 }
 
 const helpText = `Формат: [дата] категория сумма [валюта] [@оплата] [описание]
@@ -29,10 +42,14 @@ const helpText = `Формат: [дата] категория сумма [вал
 
 Дата YYYY-MM-DD может стоять в любом месте сообщения.
 
+Число без категории (1337) — поиск 5 последних списаний на эту сумму
+или на 1 больше/меньше за последние 3 месяца в основной валюте.
+
 По умолчанию: RSD, Raif. Для EUR выбираем оплату кнопками.
 /accounts — категории
-/bills — шаблоны счетов
+/bills — счета и их статус за текущий месяц
 /bill ID — открыть шаблон
+/recent — последние сохранённые записи
 /cancel — закончить текущий ввод`
 
 func (a *App) Run(ctx context.Context) error {
@@ -50,8 +67,16 @@ func (a *App) Run(ctx context.Context) error {
 		return err
 	}
 	log.Print("Bot is running; send /start in your private Telegram chat")
+	var nextDelivery time.Time
 	for ctx.Err() == nil {
-		if err = a.Reminders(ctx, time.Now()); err != nil {
+		now := a.now()
+		if !now.Before(nextDelivery) {
+			nextDelivery = now.Add(time.Minute)
+			if err = a.Deliveries(ctx); err != nil {
+				log.Printf("Message delivery: %v", err)
+			}
+		}
+		if err = a.Reminders(ctx, now); err != nil {
 			log.Printf("Reminders: %v", err)
 		}
 		updates, err := a.Telegram.Updates(ctx, offset, 20)
@@ -95,9 +120,25 @@ func (a *App) Handle(ctx context.Context, u Update) error {
 		return nil
 	}
 	if err != nil {
-		_, sendErr := a.Telegram.Send(ctx, chat, "Не получилось: "+err.Error(), nil)
+		text := "Не получилось: " + err.Error()
+		var committed *ledgerActionError
+		if errors.As(err, &committed) {
+			text = "Изменения сохранены в Fava. Не вводите расход повторно."
+			if committed.deleted {
+				text = "Транзакция удалена из Fava."
+			}
+			if committed.retry {
+				text += " Не удалось обновить сообщение; бот повторит отправку автоматически."
+			} else {
+				text += " Не удалось сохранить состояние бота; проверьте запись в Fava."
+			}
+			if committed.retry && !committed.deleted {
+				text += " Карточку можно открыть через /recent."
+			}
+		}
+		_, sendErr := a.Telegram.Send(ctx, chat, text, nil)
 		if sendErr != nil {
-			return fmt.Errorf("%v; %v", err, sendErr)
+			return fmt.Errorf("%w; %v", err, sendErr)
 		}
 	}
 	return err
@@ -137,21 +178,16 @@ func (a *App) message(ctx context.Context, m Message) error {
 		return err
 	}
 	if text == "/bills" {
-		lines := []string{"Ежемесячные шаблоны:"}
-		for _, r := range a.Config.Reminders {
-			lines = append(lines, fmt.Sprintf("/bill %s — %s (%d, %s)", r.ID, r.Narration, r.Day, r.Time))
-		}
-		if len(a.Config.Reminders) == 0 {
-			lines = append(lines, "Добавьте reminders в config.json и перезапустите бота.")
-		}
-		_, err := a.Telegram.Send(ctx, m.Chat.ID, strings.Join(lines, "\n"), nil)
-		return err
+		return a.listBills(ctx, m.Chat.ID)
+	}
+	if text == "/recent" {
+		return a.recent(ctx, m.Chat.ID)
 	}
 	if strings.HasPrefix(text, "/bill ") {
 		id := strings.TrimSpace(strings.TrimPrefix(text, "/bill "))
 		for _, r := range a.Config.Reminders {
 			if r.ID == id {
-				return a.promptBill(ctx, r, time.Now().In(a.Config.Location))
+				return a.promptBill(ctx, r, a.now().In(a.Config.Location), false)
 			}
 		}
 		return fmt.Errorf("неизвестный шаблон; используйте /bills")
@@ -163,8 +199,22 @@ func (a *App) message(ctx context.Context, m Message) error {
 	if err != nil {
 		return err
 	}
+	expired := pending != nil && pending.PendingUntil <= a.now().Unix()
+	if expired {
+		if err = a.State.ClearPending(m.Chat.ID); err != nil {
+			return err
+		}
+		pending = nil
+	}
 	if pending != nil {
 		return a.finishInput(ctx, pending, text)
+	}
+	if len(strings.Fields(text)) == 1 && text[0] >= '0' && text[0] <= '9' {
+		amount, err := ParseAmount(text)
+		if err != nil {
+			return err
+		}
+		return a.searchAmount(ctx, m.Chat.ID, amount)
 	}
 	cfg, err := a.withAliases()
 	if err != nil {
@@ -172,6 +222,9 @@ func (a *App) message(ctx context.Context, m Message) error {
 	}
 	d, err := ParseInput(text, time.Unix(m.Date, 0), cfg)
 	if err != nil {
+		if expired {
+			return fmt.Errorf("время редактирования истекло; откройте запись через /recent или счёт через /bill ID: %w", err)
+		}
 		return err
 	}
 	key := fmt.Sprintf("m%d_%d", m.Chat.ID, m.ID)
@@ -201,18 +254,33 @@ func (a *App) withAliases() (Config, error) {
 	return cfg, nil
 }
 func (a *App) render(ctx context.Context, i *Interaction, text string, k Keyboard) error {
+	return a.display(ctx, i, text, k, false)
+}
+
+func (a *App) display(ctx context.Context, i *Interaction, text string, k Keyboard, fresh bool) error {
 	if err := a.State.Save(i); err != nil {
 		return err
 	}
-	if i.MessageID == 0 {
-		m, err := a.Telegram.Send(ctx, i.ChatID, text, k)
-		if err != nil {
+	if err := a.syncLedgerReminder(i); err != nil {
+		return err
+	}
+	if !fresh && i.MessageID != 0 {
+		err := a.Telegram.Edit(ctx, i.ChatID, i.MessageID, text, k)
+		if err == nil {
+			i.DeliveryPending = false
+			return a.State.Save(i)
+		}
+		if !telegramErrorIs(err, "editMessageText", "message to edit not found") {
 			return err
 		}
-		i.MessageID = m.ID
-		return a.State.Save(i)
 	}
-	return a.Telegram.Edit(ctx, i.ChatID, i.MessageID, text, k)
+	m, err := a.Telegram.Send(ctx, i.ChatID, text, k)
+	if err != nil {
+		return err
+	}
+	i.MessageID = m.ID
+	i.DeliveryPending = false
+	return a.State.Save(i)
 }
 func summary(d Draft) string {
 	lines := []string{d.Date + " · " + d.Narration}
@@ -232,6 +300,9 @@ func shortAccount(s string) string {
 	return strings.ReplaceAll(s, ":", " › ")
 }
 func (a *App) current(ctx context.Context, i *Interaction) (Draft, error) {
+	if i.Deleted {
+		return Draft{}, errTransactionDeleted
+	}
 	if i.LedgerID == "" {
 		if i.Draft == nil {
 			return Draft{}, fmt.Errorf("ввод уже отменён")
@@ -243,12 +314,28 @@ func (a *App) current(ctx context.Context, i *Interaction) (Draft, error) {
 		return Draft{}, err
 	}
 	if e == nil {
-		return Draft{}, fmt.Errorf("транзакция уже удалена")
+		return Draft{}, errTransactionDeleted
 	}
 	return DraftFromContext(*e)
 }
 func (a *App) showSaved(ctx context.Context, i *Interaction) error {
+	if i.DeliveryPending {
+		return a.deliverLedgerResult(ctx, i, false)
+	}
+	return a.savedMessage(ctx, i, false)
+}
+
+func (a *App) savedMessage(ctx context.Context, i *Interaction, fresh bool) error {
+	if i.Deleted {
+		return a.display(ctx, i, "Транзакция удалена из Fava.", nil, fresh)
+	}
 	d, err := a.current(ctx, i)
+	if errors.Is(err, errTransactionDeleted) {
+		i.Deleted = true
+		i.Draft = nil
+		i.Mode = ""
+		return a.display(ctx, i, "Транзакция уже удалена из Fava.", nil, fresh)
+	}
 	if err != nil {
 		return err
 	}
@@ -259,7 +346,7 @@ func (a *App) showSaved(ctx context.Context, i *Interaction) error {
 	if i.Alias != "" {
 		k = append(k, []Button{{Text: "Запомнить «" + i.Alias + "»", Data: "remember:" + i.Key}})
 	}
-	return a.render(ctx, i, "Добавлено в Fava\n"+summary(d), k)
+	return a.display(ctx, i, "Добавлено в Fava\n"+summary(d), k, fresh)
 }
 func (a *App) finish(ctx context.Context, i *Interaction) error {
 	if i.LedgerID != "" {
@@ -287,14 +374,7 @@ func (a *App) finish(ctx context.Context, i *Interaction) error {
 		return a.render(ctx, i, "Не удалось сохранить: "+err.Error(), Keyboard{{{Text: "Повторить", Data: "add:" + i.Key}, {Text: "Отменить", Data: "cancel:" + i.Key}}})
 	}
 	i.LedgerID = e.Entry.ID()
-	i.Draft = nil
-	i.Mode = ""
-	if i.Reminder != "" {
-		if err = a.State.SetReminder(i.Reminder, "added", 0); err != nil {
-			return err
-		}
-	}
-	return a.showSaved(ctx, i)
+	return a.ledgerChanged(ctx, i, false)
 }
 
 func (a *App) choose(ctx context.Context, i *Interaction, mode string, choices []string, page int) error {
@@ -346,7 +426,16 @@ func (a *App) callback(ctx context.Context, c Callback) error {
 	if err != nil {
 		return err
 	}
-	if i == nil || i.ChatID != c.Message.Chat.ID || i.MessageID != c.Message.ID {
+	if i == nil || i.ChatID != c.Message.Chat.ID {
+		return fmt.Errorf("это действие больше недоступно")
+	}
+	if p[0] == "open" && len(p) == 2 && i.LedgerID != "" {
+		if i.DeliveryPending {
+			return a.deliverLedgerResult(ctx, i, true)
+		}
+		return a.savedMessage(ctx, i, true)
+	}
+	if i.MessageID != c.Message.ID {
 		return fmt.Errorf("это действие больше недоступно")
 	}
 	switch p[0] {
@@ -362,12 +451,13 @@ func (a *App) callback(ctx context.Context, c Callback) error {
 		if i.LedgerID == "" {
 			return fmt.Errorf("транзакция ещё не сохранена")
 		}
+		if i.Deleted {
+			return a.deliverLedgerResult(ctx, i, false)
+		}
 		if err = a.Fava.Delete(ctx, i.LedgerID); err != nil {
 			return err
 		}
-		i.Draft = nil
-		i.Mode = ""
-		return a.render(ctx, i, "Транзакция удалена из Fava.", nil)
+		return a.ledgerChanged(ctx, i, true)
 	case "pay":
 		d, err := a.current(ctx, i)
 		if err != nil {
@@ -416,7 +506,7 @@ func (a *App) callback(ctx context.Context, c Callback) error {
 		if _, err = a.Fava.Edit(ctx, i.LedgerID, d); err != nil {
 			return err
 		}
-		return a.showSaved(ctx, i)
+		return a.ledgerChanged(ctx, i, false)
 	case "remember":
 		if i.Alias == "" {
 			return a.showSaved(ctx, i)
@@ -442,6 +532,7 @@ func (a *App) callback(ctx context.Context, c Callback) error {
 		}
 		// Only unsaved drafts are persisted. Edits read the transaction again on reply.
 		i.Mode = p[0]
+		i.PendingUntil = a.now().Add(editTimeout).Unix()
 		label := "Введите описание"
 		if p[0] == "date" {
 			label = "Введите дату YYYY-MM-DD"
@@ -458,10 +549,18 @@ func (a *App) callback(ctx context.Context, c Callback) error {
 		if i.LedgerID != "" {
 			back = "back:" + i.Key
 		}
-		return a.render(ctx, i, label+"\n"+summary(d), Keyboard{{{Text: "Отмена", Data: back}}})
+		// A fresh prompt gets a full message lifetime even if the original card is old.
+		if err = a.display(ctx, i, label+"\n"+summary(d)+"\n\nОтветьте в течение 30 минут; /cancel для отмены.", Keyboard{{{Text: "Отмена", Data: back}}}, true); err != nil {
+			i.Mode = ""
+			return errors.Join(err, a.State.Save(i))
+		}
+		return nil
 	case "skip":
 		if i.Reminder == "" {
 			return fmt.Errorf("это не напоминание")
+		}
+		if i.LedgerID != "" && !i.Deleted {
+			return a.showSaved(ctx, i)
 		}
 		if err = a.State.SetReminder(i.Reminder, "skipped", 0); err != nil {
 			return err
@@ -473,7 +572,10 @@ func (a *App) callback(ctx context.Context, c Callback) error {
 		if i.Reminder == "" {
 			return fmt.Errorf("это не напоминание")
 		}
-		if err = a.State.SetReminder(i.Reminder, "snoozed", time.Now().Add(24*time.Hour).Unix()); err != nil {
+		if i.LedgerID != "" && !i.Deleted {
+			return a.showSaved(ctx, i)
+		}
+		if err = a.State.SetReminder(i.Reminder, "snoozed", a.now().Add(24*time.Hour).Unix()); err != nil {
 			return err
 		}
 		i.Mode = ""
@@ -531,7 +633,7 @@ func (a *App) finishInput(ctx context.Context, i *Interaction, text string) erro
 		if _, err = a.Fava.Edit(ctx, i.LedgerID, d); err != nil {
 			return err
 		}
-		return a.showSaved(ctx, i)
+		return a.ledgerChanged(ctx, i, false)
 	}
 	i.Draft = &d
 	return a.showBill(ctx, i)
@@ -554,7 +656,7 @@ func (a *App) billDraft(r Reminder, now time.Time) (Draft, error) {
 	}
 	return d, nil
 }
-func (a *App) promptBill(ctx context.Context, r Reminder, now time.Time) error {
+func (a *App) promptBill(ctx context.Context, r Reminder, now time.Time, fresh bool) error {
 	period := r.ID + "/" + now.Format("2006-01")
 	d, err := a.billDraft(r, now)
 	if err != nil {
@@ -568,26 +670,60 @@ func (a *App) promptBill(ctx context.Context, r Reminder, now time.Time) error {
 	if i == nil {
 		i = &Interaction{Key: key, ChatID: a.Config.UserID, Reminder: period, Draft: &d}
 	}
+	if i.Deleted {
+		i.LedgerID = ""
+		i.Deleted = false
+		i.SavedAt = 0
+		i.DeliveryPending = false
+	}
 	if i.LedgerID != "" {
-		return a.showSaved(ctx, i)
+		if i.DeliveryPending {
+			return a.deliverLedgerResult(ctx, i, fresh)
+		}
+		return a.savedMessage(ctx, i, fresh)
 	}
 	if i.Draft == nil {
 		i.Draft = &d
 	}
-	if err = a.showBill(ctx, i); err != nil {
+	i.Mode = ""
+	if err = a.billMessage(ctx, i, fresh); err != nil {
 		return err
 	}
 	return a.State.SetReminder(period, "prompted", 0)
 }
 func (a *App) showBill(ctx context.Context, i *Interaction) error {
+	return a.billMessage(ctx, i, false)
+}
+
+func (a *App) billMessage(ctx context.Context, i *Interaction, fresh bool) error {
 	if i.Draft == nil {
 		return fmt.Errorf("нет шаблона")
 	}
-	return a.render(ctx, i, "Записать оплату?\n"+summary(*i.Draft), Keyboard{{{Text: "Добавить", Data: "add:" + i.Key}, {Text: "Изменить сумму", Data: "amount:" + i.Key}}, {{Text: "Напомнить позже", Data: "snooze:" + i.Key}, {Text: "Пропустить", Data: "skip:" + i.Key}}})
+	return a.display(ctx, i, "Записать оплату?\n"+summary(*i.Draft), Keyboard{{{Text: "Добавить", Data: "add:" + i.Key}, {Text: "Изменить сумму", Data: "amount:" + i.Key}}, {{Text: "Напомнить позже", Data: "snooze:" + i.Key}, {Text: "Пропустить", Data: "skip:" + i.Key}}}, fresh)
 }
 
 func (a *App) Reminders(ctx context.Context, now time.Time) error {
 	now = now.In(a.Config.Location)
+	periods, err := a.State.DueSnoozes(now.Unix())
+	if err != nil {
+		return err
+	}
+	// A 24-hour snooze may belong to the previous month or year.
+	for _, period := range periods {
+		id, month, _ := strings.Cut(period, "/")
+		periodDate, err := time.ParseInLocation("2006-01", month, a.Config.Location)
+		if err != nil {
+			return err
+		}
+		for _, r := range a.Config.Reminders {
+			if r.ID == id {
+				if err = a.promptBill(ctx, r, periodDate, true); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
 	for _, r := range a.Config.Reminders {
 		lastDay := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, a.Config.Location).Day()
 		day := r.Day
@@ -596,18 +732,14 @@ func (a *App) Reminders(ctx context.Context, now time.Time) error {
 		}
 		clock, _ := time.Parse("15:04", r.Time)
 		due := time.Date(now.Year(), now.Month(), day, clock.Hour(), clock.Minute(), 0, 0, a.Config.Location)
-		status, snooze, err := a.State.Reminder(r.ID + "/" + now.Format("2006-01"))
+		status, _, err := a.State.Reminder(r.ID + "/" + now.Format("2006-01"))
 		if err != nil {
 			return err
 		}
-		if status == "snoozed" {
-			if now.Unix() < snooze {
-				continue
-			}
-		} else if status != "" || now.Before(due) {
+		if status != "" || now.Before(due) {
 			continue
 		}
-		if err = a.promptBill(ctx, r, now); err != nil {
+		if err = a.promptBill(ctx, r, now, true); err != nil {
 			return err
 		}
 	}

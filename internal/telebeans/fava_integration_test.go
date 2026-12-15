@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -36,6 +37,11 @@ const currentFixture = `2020-01-01 custom "fava-option" "default-file" "current.
 
 func disposableFava(t *testing.T) (*Fava, string) {
 	t.Helper()
+	return disposableFavaWithSource(t, currentFixture)
+}
+
+func disposableFavaWithSource(t *testing.T, source string) (*Fava, string) {
+	t.Helper()
 	binary := *testFavaBinary
 	if binary == "" {
 		t.Skip("set TELEBEANS_TEST_FAVA to a Fava executable to run real API integration tests")
@@ -43,7 +49,7 @@ func disposableFava(t *testing.T) (*Fava, string) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "all.beancount")
 	current := filepath.Join(dir, "current.beancount")
-	for p, s := range map[string]string{root: fixture, current: currentFixture} {
+	for p, s := range map[string]string{root: fixture, current: source} {
 		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -80,11 +86,14 @@ func disposableFava(t *testing.T) (*Fava, string) {
 }
 
 type telegramFake struct {
-	t        *testing.T
-	latest   string
-	keyboard Keyboard
-	id       int64
-	calls    int
+	t          *testing.T
+	latest     string
+	keyboard   Keyboard
+	id         int64
+	calls      int
+	missing    map[int64]bool
+	failMethod string
+	failCount  int
 }
 
 func (fake *telegramFake) serve(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +109,18 @@ func (fake *telegramFake) serve(w http.ResponseWriter, r *http.Request) {
 		fake.t.Error(err)
 	}
 	fake.calls++
-	switch filepath.Base(r.URL.Path) {
+	method := filepath.Base(r.URL.Path)
+	w.Header().Set("Content-Type", "application/json")
+	if method == fake.failMethod && fake.failCount > 0 {
+		fake.failCount--
+		json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": 500, "description": "temporary Telegram failure"})
+		return
+	}
+	if method == "editMessageText" && fake.missing[body.MessageID] {
+		json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": 400, "description": "Bad Request: message to edit not found"})
+		return
+	}
+	switch method {
 	case "sendMessage":
 		fake.id++
 		fallthrough
@@ -108,8 +128,96 @@ func (fake *telegramFake) serve(w http.ResponseWriter, r *http.Request) {
 		fake.latest = body.Text
 		fake.keyboard = body.Markup.Keyboard
 	}
-	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": fake.id, "chat": map[string]any{"id": body.ChatID, "type": "private"}}})
+}
+
+func TestFavaWritesSurviveMissingMessagesAndDeliveryFailure(t *testing.T) {
+	f, current := disposableFava(t)
+	cfg := testConfig()
+	cfg.DBPath = filepath.Join(t.TempDir(), "state.db")
+	state, err := OpenState(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &telegramFake{t: t, missing: map[int64]bool{}}
+	server := httptest.NewServer(http.HandlerFunc(fake.serve))
+	defer server.Close()
+	now := time.Date(2026, 10, 3, 12, 0, 0, 0, cfg.Location)
+	app := &App{Config: cfg, State: state, Fava: f, Telegram: &Telegram{Base: server.URL, HTTP: server.Client()}, Now: func() time.Time { return now }}
+	t.Cleanup(func() { app.State.Close() })
+	if err = recoverySend(app, 1, "дома 350"); err != nil {
+		t.Fatal(err)
+	}
+	i := recoveryInteraction(t, app, "m123_1")
+	fake.missing[i.MessageID] = true
+	// An in-flight button press races with auto-deletion of its card.
+	if err = recoveryClick(app, i.MessageID, "edit:"+i.Key); err != nil {
+		t.Fatal(err)
+	}
+	replaced := recoveryInteraction(t, app, i.Key)
+	if replaced.MessageID == i.MessageID {
+		t.Fatal("missing message was not replaced")
+	}
+	if err = recoveryClick(app, replaced.MessageID, "amount:"+i.Key); err != nil {
+		t.Fatal(err)
+	}
+	fake.failMethod, fake.failCount = "editMessageText", 1
+	err = recoverySend(app, 2, "450")
+	var committed *ledgerActionError
+	if !errors.As(err, &committed) {
+		t.Fatalf("lost successful edit outcome: %v", err)
+	}
+	i = recoveryInteraction(t, app, i.Key)
+	if !i.DeliveryPending || i.Draft != nil || i.Mode != "" {
+		t.Fatalf("edit outcome not persisted: %+v", i)
+	}
+	entry, err := f.Find(context.Background(), i.LedgerID)
+	if err != nil || entry == nil {
+		t.Fatalf("missing edited transaction: %v", err)
+	}
+	draft, err := DraftFromContext(*entry)
+	if err != nil || draft.Expenses[0].Minor != 45000 {
+		t.Fatalf("failed Telegram delivery lost edit: %+v %v", draft, err)
+	}
+	if err = app.State.Close(); err != nil {
+		t.Fatal(err)
+	}
+	app.State, err = OpenState(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.missing[i.MessageID] = true
+	now = now.Add(24 * time.Hour)
+	if err = app.Deliveries(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	i = recoveryInteraction(t, app, i.Key)
+	if i.DeliveryPending || !strings.Contains(fake.latest, "450 RSD") {
+		t.Fatalf("confirmation did not recover current contents: %+v %s", i, fake.latest)
+	}
+	contents, err := os.ReadFile(current)
+	if err != nil || strings.Count(string(contents), `telebeans_id: "m123_1"`) != 1 {
+		t.Fatalf("recovery duplicated the expense: %s %v", contents, err)
+	}
+	if err = recoverySend(app, 3, "/recent"); err != nil {
+		t.Fatal(err)
+	}
+	if err = recoveryClick(app, fake.id, fake.button(t, "Открыть")); err != nil {
+		t.Fatal(err)
+	}
+	i = recoveryInteraction(t, app, i.Key)
+	fake.failMethod, fake.failCount = "editMessageText", 1
+	err = recoveryClick(app, i.MessageID, "undo:"+i.Key)
+	if !errors.As(err, &committed) {
+		t.Fatalf("lost successful undo outcome: %v", err)
+	}
+	if err = app.Deliveries(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = f.Find(context.Background(), i.LedgerID)
+	if err != nil || entry != nil || recoveryInteraction(t, app, i.Key).DeliveryPending {
+		t.Fatalf("undo did not survive delivery failure: %+v %v", entry, err)
+	}
 }
 func (fake *telegramFake) button(t *testing.T, text string) string {
 	t.Helper()

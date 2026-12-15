@@ -10,15 +10,19 @@ import (
 
 // Saved transactions have only a ledger reference here. Their contents always come from Fava.
 type Interaction struct {
-	Key       string   `json:"key"`
-	ChatID    int64    `json:"chat_id"`
-	MessageID int64    `json:"message_id"`
-	LedgerID  string   `json:"ledger_id"`
-	Draft     *Draft   `json:"draft,omitempty"`
-	Mode      string   `json:"mode,omitempty"`
-	Choices   []string `json:"choices,omitempty"`
-	Alias     string   `json:"alias,omitempty"`
-	Reminder  string   `json:"reminder,omitempty"`
+	Key             string   `json:"key"`
+	ChatID          int64    `json:"chat_id"`
+	MessageID       int64    `json:"message_id"`
+	LedgerID        string   `json:"ledger_id"`
+	Draft           *Draft   `json:"draft,omitempty"`
+	Mode            string   `json:"mode,omitempty"`
+	Choices         []string `json:"choices,omitempty"`
+	Alias           string   `json:"alias,omitempty"`
+	Reminder        string   `json:"reminder,omitempty"`
+	PendingUntil    int64    `json:"pending_until,omitempty"`
+	SavedAt         int64    `json:"saved_at,omitempty"`
+	Deleted         bool     `json:"deleted,omitempty"`
+	DeliveryPending bool     `json:"delivery_pending,omitempty"`
 }
 type State struct{ db *sql.DB }
 
@@ -40,13 +44,15 @@ CREATE TABLE IF NOT EXISTS reminders (period TEXT PRIMARY KEY, status TEXT NOT N
 }
 func (s *State) Close() error { return s.db.Close() }
 func (s *State) Save(i *Interaction) error {
-	b, err := json.Marshal(i)
-	if err != nil {
-		return err
-	}
 	awaiting := 0
 	if i.Mode == "amount" || i.Mode == "narration" || i.Mode == "date" {
 		awaiting = 1
+	} else {
+		i.PendingUntil = 0
+	}
+	b, err := json.Marshal(i)
+	if err != nil {
+		return err
 	}
 	_, err = s.db.Exec(`INSERT INTO interactions VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET chat=excluded.chat, awaiting=excluded.awaiting, body=excluded.body`, i.Key, i.ChatID, awaiting, string(b))
 	return err
@@ -67,6 +73,38 @@ func (s *State) Get(key string) (*Interaction, error) {
 }
 func (s *State) Pending(chat int64) (*Interaction, error) {
 	return decodeInteraction(s.db.QueryRow(`SELECT body FROM interactions WHERE chat=? AND awaiting=1 ORDER BY rowid DESC LIMIT 1`, chat))
+}
+
+func (s *State) interactions(query string, args ...any) ([]*Interaction, error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []*Interaction
+	for rows.Next() {
+		var body string
+		if err = rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		var i Interaction
+		if err = json.Unmarshal([]byte(body), &i); err != nil {
+			return nil, err
+		}
+		result = append(result, &i)
+	}
+	return result, rows.Err()
+}
+
+func (s *State) Recent(chat int64, limit int) ([]*Interaction, error) {
+	return s.interactions(`SELECT body FROM interactions WHERE chat=?
+AND COALESCE(json_extract(body, '$.ledger_id'), '') != ''
+AND COALESCE(json_extract(body, '$.deleted'), 0) = 0
+ORDER BY COALESCE(json_extract(body, '$.saved_at'), 0) DESC, rowid DESC LIMIT ?`, chat, limit)
+}
+
+func (s *State) Deliveries(chat int64) ([]*Interaction, error) {
+	return s.interactions(`SELECT body FROM interactions WHERE chat=? AND json_extract(body, '$.delivery_pending') = 1 ORDER BY rowid`, chat)
 }
 func (s *State) ClearPending(chat int64) error {
 	rows, err := s.db.Query(`SELECT body FROM interactions WHERE chat=? AND awaiting=1`, chat)
@@ -148,4 +186,21 @@ func (s *State) Reminder(period string) (string, int64, error) {
 func (s *State) SetReminder(period, status string, due int64) error {
 	_, err := s.db.Exec(`INSERT INTO reminders VALUES (?,?,?) ON CONFLICT(period) DO UPDATE SET status=excluded.status,due=excluded.due`, period, status, due)
 	return err
+}
+
+func (s *State) DueSnoozes(now int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT period FROM reminders WHERE status='snoozed' AND due<=? ORDER BY due`, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var periods []string
+	for rows.Next() {
+		var period string
+		if err = rows.Scan(&period); err != nil {
+			return nil, err
+		}
+		periods = append(periods, period)
+	}
+	return periods, rows.Err()
 }
